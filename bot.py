@@ -1,491 +1,477 @@
-import os
+import asyncio
 import json
 import logging
-import asyncio
-from threading import Thread
+import os
+import sqlite3
+import threading
+from typing import Any, Dict, List, Optional
+
 from flask import Flask
-import firebase_admin
-from firebase_admin import credentials, firestore
-from telegram import (
-    Update,
-    InlineKeyboardButton,
-    InlineKeyboardMarkup,
-    MessageEntity,
-    ChatMemberUpdated,
-)
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram.constants import ParseMode
+from telegram.error import Forbidden, TelegramError
 from telegram.ext import (
     Application,
-    CommandHandler,
-    MessageHandler,
     CallbackQueryHandler,
-    ChatMemberHandler,
+    ChatJoinRequestHandler,
+    CommandHandler,
     ContextTypes,
+    MessageHandler,
     filters,
 )
 
-# ================= LOGGING =================
 logging.basicConfig(
-    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+    level=logging.INFO,
 )
 logger = logging.getLogger(__name__)
 
-# ================= CONFIG =================
-BOT_TOKEN = os.environ.get(
-    "BOT_TOKEN", "9194746480:AAEyoW51MyVJRPBqmxHltVPNyogPLUSFQZo"
-)
-OWNER_ID = int(os.environ.get("OWNER_ID", "6054005253"))
-FIREBASE_CRED_JSON = os.environ.get("FIREBASE_CRED_JSON", "")
+BOT_TOKEN = os.getenv("BOT_TOKEN", "").strip()
+OWNER_ID = int(os.getenv("OWNER_ID", "0") or "0")
+PORT = int(os.getenv("PORT", "10000") or "10000")
 
-# ================= FIREBASE SETUP =================
-def init_firebase():
-    if not firebase_admin._apps:
-        if FIREBASE_CRED_JSON:
-            cred_dict = json.loads(FIREBASE_CRED_JSON)
-            cred = credentials.Certificate(cred_dict)
-        elif os.path.exists("serviceAccountKey.json"):
-            cred = credentials.Certificate("serviceAccountKey.json")
-        else:
-            raise ValueError(
-                "Firebase credentials नहीं मिलीं! Render में FIREBASE_CRED_JSON सेट करें या serviceAccountKey.json रखें।"
-            )
-        firebase_admin.initialize_app(cred)
-    return firestore.client()
+DB_PATH = "bot_data.db"
+STATE_FILE = "bot_state.json"
 
-db = init_firebase()
+# Optional Firebase Admin SDK support
+FIREBASE_READY = False
+FIREBASE_BUCKET_REF = None
+try:
+    creds_raw = os.getenv("FIREBASE_CREDS_JSON", "").strip()
+    db_url = os.getenv("FIREBASE_DB_URL", "").strip()
+    if creds_raw and db_url:
+        import firebase_admin
+        from firebase_admin import credentials, db as fb_db
 
-# ================= FLASK KEEP-ALIVE (Render Free Tier) =================
-flask_app = Flask(__name__)
+        creds_dict = json.loads(creds_raw)
+        if not firebase_admin._apps:
+            cred = credentials.Certificate(creds_dict)
+            firebase_admin.initialize_app(cred, {"databaseURL": db_url})
+        FIREBASE_BUCKET_REF = fb_db.reference("joinwelcomebot")
+        FIREBASE_READY = True
+        logger.info("Firebase Realtime Database initialized.")
+except Exception as exc:
+    logger.warning("Firebase init skipped/failed, using local DB/JSON: %s", exc)
 
-@flask_app.route("/")
-@flask_app.route("/health")
-def health():
-    return "OK - Welcome Bot Running!", 200
 
-def run_flask():
-    port = int(os.environ.get("PORT", 10000))
-    flask_app.run(host="0.0.0.0", port=port, debug=False, use_reloader=False)
+# ----------------- Persistence Layer -----------------
+def init_sqlite() -> None:
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS users (
+            user_id INTEGER PRIMARY KEY,
+            username TEXT,
+            first_name TEXT,
+            left_channel INTEGER DEFAULT 0
+        )
+        """
+    )
+    cur.execute(
+        """
+        CREATE TABLE IF NOT EXISTS admins (
+            user_id INTEGER PRIMARY KEY
+        )
+        """
+    )
+    if OWNER_ID:
+        cur.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (OWNER_ID,))
+    conn.commit()
+    conn.close()
 
-# ================= HELPER FUNCTIONS =================
+
+def default_state() -> Dict[str, Any]:
+    return {
+        "welcome": {
+            "type": "text",  # text | photo | video
+            "text": "Welcome {user_name}! 👋",
+            "file_id": None,
+            "entities": None,
+            "buttons": [],  # [{"text": "VIP", "url": "https://..."}]
+        },
+        "draft_buttons": [],
+    }
+
+
+def load_state() -> Dict[str, Any]:
+    state = default_state()
+    if FIREBASE_READY and FIREBASE_BUCKET_REF is not None:
+        try:
+            remote = FIREBASE_BUCKET_REF.child("state").get()
+            if isinstance(remote, dict):
+                state["welcome"].update(remote.get("welcome") or {})
+                state["draft_buttons"] = remote.get("draft_buttons") or []
+                return state
+        except Exception as exc:
+            logger.warning("Firebase load_state failed: %s", exc)
+
+    if os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, "r", encoding="utf-8") as f:
+                loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    state["welcome"].update(loaded.get("welcome") or {})
+                    state["draft_buttons"] = loaded.get("draft_buttons") or []
+        except Exception as exc:
+            logger.warning("Local state load failed: %s", exc)
+    return state
+
+
+def save_state(state: Dict[str, Any]) -> None:
+    try:
+        with open(STATE_FILE, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+    except Exception as exc:
+        logger.warning("Local state save failed: %s", exc)
+
+    if FIREBASE_READY and FIREBASE_BUCKET_REF is not None:
+        try:
+            FIREBASE_BUCKET_REF.child("state").set(state)
+        except Exception as exc:
+            logger.warning("Firebase save_state failed: %s", exc)
+
+
+def upsert_user(user_id: int, username: str = "", first_name: str = "", left_channel: Optional[int] = None) -> None:
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute(
+        """
+        INSERT INTO users (user_id, username, first_name, left_channel)
+        VALUES (?, ?, ?, COALESCE(?, 0))
+        ON CONFLICT(user_id) DO UPDATE SET
+            username = COALESCE(NULLIF(excluded.username, ''), users.username),
+            first_name = COALESCE(NULLIF(excluded.first_name, ''), users.first_name),
+            left_channel = COALESCE(?, users.left_channel)
+        """,
+        (user_id, username, first_name, left_channel, left_channel),
+    )
+    conn.commit()
+    conn.close()
+
+    if FIREBASE_READY and FIREBASE_BUCKET_REF is not None:
+        try:
+            payload: Dict[str, Any] = {
+                "user_id": user_id,
+                "username": username,
+                "first_name": first_name,
+            }
+            if left_channel is not None:
+                payload["left_channel"] = left_channel
+            FIREBASE_BUCKET_REF.child("users").child(str(user_id)).update(payload)
+        except Exception as exc:
+            logger.warning("Firebase upsert_user failed: %s", exc)
+
+
+def get_all_users(only_left: bool = False) -> List[int]:
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    if only_left:
+        cur.execute("SELECT user_id FROM users WHERE left_channel = 1")
+    else:
+        cur.execute("SELECT user_id FROM users")
+    rows = [int(r[0]) for r in cur.fetchall()]
+    conn.close()
+    return rows
+
+
+def get_stats() -> Dict[str, int]:
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT COUNT(*) FROM users")
+    total = int(cur.fetchone()[0])
+    cur.execute("SELECT COUNT(*) FROM users WHERE left_channel = 1")
+    left_cnt = int(cur.fetchone()[0])
+    conn.close()
+    return {"total": total, "left": left_cnt}
+
+
 def is_admin(user_id: int) -> bool:
     if OWNER_ID and user_id == OWNER_ID:
         return True
-    doc = db.collection("admins").document(str(user_id)).get()
-    return doc.exists
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT 1 FROM admins WHERE user_id = ?", (user_id,))
+    row = cur.fetchone()
+    conn.close()
+    return row is not None
 
-def serialize_entities(entities):
-    if not entities:
-        return []
-    return [e.to_dict() for e in entities]
 
-def deserialize_entities(entities_data):
-    if not entities_data:
-        return None
-    return [MessageEntity.de_json(e, None) for e in entities_data]
+# ----------------- UI Helpers -----------------
+def admin_panel_keyboard() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(
+        [
+            [
+                InlineKeyboardButton("➕ Add Welcome Msg", callback_data="add_welcome"),
+                InlineKeyboardButton("📝 List/Edit Welcome", callback_data="edit_welcome"),
+            ],
+            [
+                InlineKeyboardButton("🔗 Add URL Button", callback_data="add_btn"),
+                InlineKeyboardButton("👁 Preview Welcome", callback_data="preview_welcome"),
+            ],
+            [
+                InlineKeyboardButton("📢 Broadcast (Left Users)", callback_data="bcast_left"),
+                InlineKeyboardButton("📣 Broadcast (All Users)", callback_data="bcast_all"),
+            ],
+            [InlineKeyboardButton("📊 Stats", callback_data="stats")],
+        ]
+    )
 
-def build_keyboard(buttons):
+
+def build_buttons_markup(buttons: List[Dict[str, str]]) -> Optional[InlineKeyboardMarkup]:
     if not buttons:
         return None
-    keyboard = []
+    rows = []
     for btn in buttons:
-        text = btn.get("text", "Open")
-        url = btn.get("url", "")
-        if url.startswith(("http://", "https://", "tg://")):
-            keyboard.append([InlineKeyboardButton(text, url=url)])
-    return InlineKeyboardMarkup(keyboard) if keyboard else None
+        text = (btn.get("text") or "").strip()
+        url = (btn.get("url") or "").strip()
+        if text and url:
+            rows.append([InlineKeyboardButton(text=text, url=url)])
+    return InlineKeyboardMarkup(rows) if rows else None
 
-async def send_rich_message(bot, chat_id, msg_data, user_name="Member"):
-    text = (msg_data.get("text") or "").replace("{user_name}", user_name)
-    entities = deserialize_entities(msg_data.get("entities"))
-    reply_markup = build_keyboard(msg_data.get("buttons", []))
-    media_type = msg_data.get("media_type")
-    file_id = msg_data.get("file_id")
 
-    if media_type == "photo" and file_id:
+def format_welcome_text(template: str, first_name: str, username: str) -> str:
+    display_name = first_name or (f"@{username}" if username else "Member")
+    return template.replace("{user_name}", display_name).replace("{username}", username or display_name)
+
+
+async def send_welcome_payload(
+    bot: Any,
+    chat_id: int,
+    welcome: Dict[str, Any],
+    first_name: str = "",
+    username: str = "",
+) -> None:
+    text = format_welcome_text(welcome.get("text") or "Welcome {user_name}!", first_name, username)
+    markup = build_buttons_markup(welcome.get("buttons") or [])
+    msg_type = welcome.get("type") or "text"
+    file_id = welcome.get("file_id")
+
+    if msg_type == "photo" and file_id:
         await bot.send_photo(
             chat_id=chat_id,
             photo=file_id,
-            caption=text or None,
-            caption_entities=entities if text else None,
-            reply_markup=reply_markup,
+            caption=text,
+            reply_markup=markup,
         )
-    elif media_type == "video" and file_id:
+    elif msg_type == "video" and file_id:
         await bot.send_video(
             chat_id=chat_id,
             video=file_id,
-            caption=text or None,
-            caption_entities=entities if text else None,
-            reply_markup=reply_markup,
+            caption=text,
+            reply_markup=markup,
         )
-    elif text:
+    else:
         await bot.send_message(
             chat_id=chat_id,
             text=text,
-            entities=entities,
-            reply_markup=reply_markup,
+            reply_markup=markup,
             disable_web_page_preview=True,
         )
 
-def get_admin_menu():
-    keyboard = [
-        [
-            InlineKeyboardButton("➕ Add Welcome Msg", callback_data="w_add"),
-            InlineKeyboardButton("📋 List/Edit Welcome", callback_data="w_list"),
-        ],
-        [InlineKeyboardButton("👁 Preview Welcome", callback_data="w_preview")],
-        [
-            InlineKeyboardButton("📢 Broadcast (Left Users)", callback_data="b_left_start"),
-            InlineKeyboardButton("📣 Broadcast (All Users)", callback_data="b_all_start"),
-        ],
-        [InlineKeyboardButton("📊 Stats", callback_data="stats")],
-    ]
-    return InlineKeyboardMarkup(keyboard)
 
-# ================= USER TRACKING (JOIN / LEAVE) =================
-async def track_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    result: ChatMemberUpdated = update.chat_member
-    if not result:
-        return
-    user = result.new_chat_member.user
-    old_status = result.old_chat_member.status
-    new_status = result.new_chat_member.status
-    chat_id = str(result.chat.id)
-    uid = str(user.id)
-
-    user_info = {
-        "user_id": user.id,
-        "first_name": user.first_name or "",
-        "username": user.username or "",
-        "chat_id": chat_id,
-    }
-
-    if old_status in ("left", "kicked") and new_status in ("member", "administrator", "creator"):
-        user_info["status"] = "joined"
-        db.collection("members").document(uid).set(user_info, merge=True)
-        db.collection("left_members").document(uid).delete()
-        welcome_docs = db.collection("welcome_messages").order_by("order").stream()
-        for doc in welcome_docs:
-            try:
-                await send_rich_message(context.bot, user.id, doc.to_dict(), user.first_name or "Friend")
-                await asyncio.sleep(0.3)
-            except Exception as e:
-                logger.warning(f"Cannot DM new member {uid}: {e}")
-
-    elif old_status in ("member", "administrator", "creator") and new_status in ("left", "kicked"):
-        user_info["status"] = "left"
-        db.collection("members").document(uid).set(user_info, merge=True)
-        db.collection("left_members").document(uid).set(user_info, merge=True)
-
-# ================= COMMANDS =================
-async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+# ----------------- Handlers -----------------
+async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     user = update.effective_user
-    uid = str(user.id)
-    db.collection("members").document(uid).set(
-        {
-            "user_id": user.id,
-            "first_name": user.first_name or "",
-            "username": user.username or "",
-            "status": "started",
-        },
-        merge=True,
-    )
-
-    welcome_docs = list(db.collection("welcome_messages").order_by("order").stream())
-    if welcome_docs:
-        for doc in welcome_docs:
-            try:
-                await send_rich_message(context.bot, user.id, doc.to_dict(), user.first_name or "Friend")
-                await asyncio.sleep(0.3)
-            except Exception as e:
-                logger.error(f"Error sending welcome msg: {e}")
-    else:
-        await update.message.reply_text("Welcome! अभी कोई वेलकम मैसेज सेट नहीं है।")
+    if not user:
+        return
+    upsert_user(user.id, user.username or "", user.first_name or "", left_channel=0)
 
     if is_admin(user.id):
-        await update.message.reply_text("👑 **Admin Panel**", reply_markup=get_admin_menu(), parse_mode="Markdown")
+        await update.message.reply_text(
+            "🛠 <b>Admin Panel</b>\nApna welcome message, URL button ya broadcast manage karein:",
+            parse_mode=ParseMode.HTML,
+            reply_markup=admin_panel_keyboard(),
+        )
+    else:
+        state = load_state()
+        await send_welcome_payload(
+            context.bot,
+            chat_id=user.id,
+            welcome=state["welcome"],
+            first_name=user.first_name or "",
+            username=user.username or "",
+        )
 
-async def admin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not is_admin(update.effective_user.id):
-        return
-    await update.message.reply_text("👑 **Admin Control Panel**", reply_markup=get_admin_menu(), parse_mode="Markdown")
 
-async def addadmin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if update.effective_user.id != OWNER_ID:
+async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    req = update.chat_join_request
+    if not req or not req.from_user:
         return
-    if not context.args:
-        await update.message.reply_text("Use: `/addadmin <numeric_user_id>`", parse_mode="Markdown")
-        return
-    new_id = context.args[0]
-    db.collection("admins").document(new_id).set({"id": int(new_id)})
-    await update.message.reply_text(f"✅ Admin added: `{new_id}`", parse_mode="Markdown")
 
-# ================= CALLBACK HANDLER =================
-async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    user = req.from_user
+    upsert_user(user.id, user.username or "", user.first_name or "", left_channel=0)
+
+    state = load_state()
+    try:
+        await send_welcome_payload(
+            context.bot,
+            chat_id=user.id,
+            welcome=state["welcome"],
+            first_name=user.first_name or "",
+            username=user.username or "",
+        )
+        logger.info("Instant welcome DM sent to user_id=%s", user.id)
+    except Forbidden:
+        logger.warning("User %s has not started/blocked the bot; DM blocked by Telegram.", user.id)
+    except TelegramError as exc:
+        logger.error("Failed to send welcome DM to %s: %s", user.id, exc)
+
+
+async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     query = update.callback_query
-    await query.answer()
-    if not is_admin(query.from_user.id):
+    if not query or not query.from_user:
         return
-    data = query.data
+    user_id = query.from_user.id
+    if not is_admin(user_id):
+        await query.answer("Admin only.", show_alert=True)
+        return
 
-    if data == "back_menu":
-        context.user_data.clear()
-        await query.edit_message_text("👑 **Admin Control Panel**", reply_markup=get_admin_menu(), parse_mode="Markdown")
+    await query.answer()
+    data = query.data or ""
+    state = load_state()
 
-    elif data == "w_add":
-        context.user_data.clear()
-        context.user_data["mode"] = "w_add_msg"
-        await query.edit_message_text(
-            "➕ **नया Welcome Message भेजें** (Text / Photo / Video + Premium Emoji).\n"
-            "नाम के लिए `{user_name}` लिख सकते हैं।",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data="back_menu")]]),
-            parse_mode="Markdown",
+    if data == "add_welcome":
+        context.user_data["mode"] = "await_welcome"
+        await query.message.reply_text(
+            "✉️ Naya Welcome Message bhejein (Text / Photo / Video).\nNaam ke liye <code>{user_name}</code> likh sakte hain.",
+            parse_mode=ParseMode.HTML,
         )
+    elif data == "edit_welcome":
+        w = state["welcome"]
+        btns = w.get("buttons") or []
+        btn_summary = "\n".join([f"• {b.get('text')} -> {b.get('url')}" for b in btns]) or "Koi button nahi"
+        await query.message.reply_text(
+            f"📝 <b>Current Welcome</b>\nType: <code>{w.get('type')}</code>\nText:\n{w.get('text')}\n\n<b>Buttons:</b>\n{btn_summary}",
+            parse_mode=ParseMode.HTML,
+            reply_markup=admin_panel_keyboard(),
+        )
+    elif data == "add_btn":
+        context.user_data["mode"] = "await_button"
+        await query.message.reply_text(
+            "🔗 Button is format mein bhejein:\n<code>Button Name | https://example.com</code>",
+            parse_mode=ParseMode.HTML,
+        )
+    elif data == "preview_welcome":
+        await send_welcome_payload(
+            context.bot,
+            chat_id=query.message.chat_id,
+            welcome=state["welcome"],
+            first_name=query.from_user.first_name or "User",
+            username=query.from_user.username or "",
+        )
+        await query.message.reply_text("✅ Preview poora hua.", reply_markup=admin_panel_keyboard())
+    elif data == "stats":
+        st = get_stats()
+        await query.message.reply_text(
+            f"📊 <b>Bot Stats</b>\nTotal Users: <b>{st['total']}</b>\nLeft Users: <b>{st['left']}</b>",
+            parse_mode=ParseMode.HTML,
+            reply_markup=admin_panel_keyboard(),
+        )
+    elif data in ("bcast_all", "bcast_left"):
+        context.user_data["mode"] = "bcast_all" if data == "bcast_all" else "bcast_left"
+        target_label = "All Users" if data == "bcast_all" else "Left Users"
+        await query.message.reply_text(f"📣 {target_label} ke liye broadcast message bhejein:")
 
-    elif data == "w_list":
-        docs = list(db.collection("welcome_messages").order_by("order").stream())
-        if not docs:
-            await query.edit_message_text(
-                "कोई Welcome Message सेट नहीं है।",
-                reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data="back_menu")]]),
-            )
+
+async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    msg = update.message
+    user = update.effective_user
+    if not msg or not user:
+        return
+
+    upsert_user(user.id, user.username or "", user.first_name or "")
+
+    if not is_admin(user.id):
+        return
+
+    mode = context.user_data.get("mode")
+    state = load_state()
+
+    if mode == "await_welcome":
+        if msg.photo:
+            state["welcome"]["type"] = "photo"
+            state["welcome"]["file_id"] = msg.photo[-1].file_id
+            state["welcome"]["text"] = msg.caption or "Welcome {user_name}! 👋"
+        elif msg.video:
+            state["welcome"]["type"] = "video"
+            state["welcome"]["file_id"] = msg.video.file_id
+            state["welcome"]["text"] = msg.caption or "Welcome {user_name}! 👋"
+        else:
+            state["welcome"]["type"] = "text"
+            state["welcome"]["file_id"] = None
+            state["welcome"]["text"] = msg.text or "Welcome {user_name}! 👋"
+        save_state(state)
+        context.user_data["mode"] = None
+        await msg.reply_text("✅ Welcome Message save ho gaya!", reply_markup=admin_panel_keyboard())
+
+    elif mode == "await_button":
+        raw = (msg.text or "").strip()
+        if "|" not in raw:
+            await msg.reply_text("❌ Format galat hai. Use: <code>VIP | https://t.me/...</code>", parse_mode=ParseMode.HTML)
             return
-        keyboard = []
-        for idx, doc in enumerate(docs, 1):
-            d = doc.to_dict()
-            snippet = (d.get("text") or "Media Message")[:22]
-            keyboard.append([
-                InlineKeyboardButton(f"#{idx}: {snippet}", callback_data=f"w_view_{doc.id}"),
-                InlineKeyboardButton("🗑", callback_data=f"w_del_{doc.id}"),
-            ])
-        keyboard.append([InlineKeyboardButton("🔙 Back", callback_data="back_menu")])
-        await query.edit_message_text("📋 **Configured Welcome Messages:**", reply_markup=InlineKeyboardMarkup(keyboard), parse_mode="Markdown")
-
-    elif data.startswith("w_view_"):
-        doc_id = data.replace("w_view_", "")
-        doc = db.collection("welcome_messages").document(doc_id).get()
-        if doc.exists:
-            await send_rich_message(context.bot, query.from_user.id, doc.to_dict(), query.from_user.first_name)
-            kb = InlineKeyboardMarkup([
-                [InlineKeyboardButton("➕ Add URL Button", callback_data=f"w_addbtn_{doc_id}")],
-                [InlineKeyboardButton("🗑 Delete", callback_data=f"w_del_{doc_id}")],
-                [InlineKeyboardButton("🔙 Back", callback_data="w_list")],
-            ])
-            await context.bot.send_message(query.from_user.id, "ऊपर इस मैसेज का प्रीव्यू है:", reply_markup=kb)
-
-    elif data.startswith("w_addbtn_"):
-        doc_id = data.replace("w_addbtn_", "")
-        context.user_data["mode"] = "w_add_btn"
-        context.user_data["target_doc"] = doc_id
-        await context.bot.send_message(
-            query.from_user.id,
-            "बटन इस फॉर्मेट में भेजें:\n`Button Name | https://example.com`",
-            parse_mode="Markdown",
-        )
-
-    elif data.startswith("w_del_"):
-        doc_id = data.replace("w_del_", "")
-        db.collection("welcome_messages").document(doc_id).delete()
-        await query.edit_message_text(
-            "✅ Welcome Message डिलीट कर दिया गया।",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data="w_list")]]),
-        )
-
-    elif data == "w_preview":
-        docs = list(db.collection("welcome_messages").order_by("order").stream())
-        if not docs:
-            await context.bot.send_message(query.from_user.id, "कोई Welcome Message नहीं है।")
+        name, url = [part.strip() for part in raw.split("|", 1)]
+        if not name or not (url.startswith("http://") or url.startswith("https://")):
+            await msg.reply_text("❌ Valid URL (https://...) aur button name bhejein.")
             return
-        for doc in docs:
-            await send_rich_message(context.bot, query.from_user.id, doc.to_dict(), query.from_user.first_name)
-        await context.bot.send_message(query.from_user.id, "✅ प्रीव्यू पूरा हुआ।", reply_markup=get_admin_menu())
-
-    elif data in ("b_left_start", "b_all_start"):
-        context.user_data.clear()
-        context.user_data["mode"] = "b_compose"
-        context.user_data["b_target"] = "left" if data == "b_left_start" else "all"
-        target_label = "चैनल छोड़ चुके मेंबर्स" if data == "b_left_start" else "सभी मेंबर्स"
-        await query.edit_message_text(
-            f"📢 **{target_label} के लिए Broadcast मैसेज भेजें**:",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Cancel", callback_data="back_menu")]]),
-            parse_mode="Markdown",
+        state["welcome"].setdefault("buttons", []).append({"text": name, "url": url})
+        save_state(state)
+        context.user_data["mode"] = None
+        await msg.reply_text(
+            f"✅ 1 button jode gaye! (<b>{name}</b>)",
+            parse_mode=ParseMode.HTML,
+            reply_markup=admin_panel_keyboard(),
         )
 
-    elif data == "b_add_btn":
-        context.user_data["mode"] = "b_add_btn"
-        await context.bot.send_message(
-            query.from_user.id,
-            "बटन इस फॉर्मेट में भेजें:\n`Button Name | https://example.com`",
-            parse_mode="Markdown",
-        )
-
-    elif data == "b_preview":
-        draft = context.user_data.get("b_draft")
-        if not draft:
-            await context.bot.send_message(query.from_user.id, "कोई ड्राफ्ट नहीं मिला।")
-            return
-        await send_rich_message(context.bot, query.from_user.id, draft, query.from_user.first_name)
-        await show_broadcast_controls(context.bot, query.from_user.id, context.user_data.get("b_target", "left"))
-
-    elif data == "b_edit":
-        context.user_data["mode"] = "b_compose"
-        await context.bot.send_message(query.from_user.id, "✏️ नया Broadcast मैसेज भेजें:")
-
-    elif data == "b_clear":
-        context.user_data.clear()
-        await query.edit_message_text("🗑 ड्राफ्ट क्लियर कर दिया गया।", reply_markup=get_admin_menu())
-
-    elif data == "b_send_now":
-        draft = context.user_data.get("b_draft")
-        target = context.user_data.get("b_target", "left")
-        if not draft:
-            await query.edit_message_text("कोई ड्राफ्ट नहीं है।", reply_markup=get_admin_menu())
-            return
-        await query.edit_message_text("🚀 Broadcast भेजा जा रहा है...")
-        col_name = "left_members" if target == "left" else "members"
-        users = list(db.collection(col_name).stream())
-        sent, failed = 0, 0
-        for u in users:
-            ud = u.to_dict()
-            uid = ud.get("user_id")
-            if not uid:
-                continue
+    elif mode in ("bcast_all", "bcast_left"):
+        only_left = mode == "bcast_left"
+        targets = get_all_users(only_left=only_left)
+        sent = 0
+        failed = 0
+        for uid in targets:
             try:
-                await send_rich_message(context.bot, uid, draft, ud.get("first_name", "Friend"))
+                await msg.copy(chat_id=uid)
                 sent += 1
                 await asyncio.sleep(0.05)
             except Exception:
                 failed += 1
-        context.user_data.clear()
-        await context.bot.send_message(
-            query.from_user.id,
-            f"✅ **Broadcast Complete!**\nSent: `{sent}` | Failed: `{failed}`",
-            reply_markup=get_admin_menu(),
-            parse_mode="Markdown",
-        )
-
-    elif data == "stats":
-        total = len(list(db.collection("members").stream()))
-        left = len(list(db.collection("left_members").stream()))
-        w_count = len(list(db.collection("welcome_messages").stream()))
-        await query.edit_message_text(
-            f"📊 **Bot Stats**\n\n"
-            f"👥 Total Tracked Users: `{total}`\n"
-            f"🚪 Left Channel Members: `{left}`\n"
-            f"👋 Active Welcome Messages: `{w_count}`",
-            reply_markup=InlineKeyboardMarkup([[InlineKeyboardButton("🔙 Back", callback_data="back_menu")]]),
-            parse_mode="Markdown",
-        )
-
-async def show_broadcast_controls(bot, chat_id, target):
-    label = "Left Users" if target == "left" else "All Users"
-    kb = InlineKeyboardMarkup([
-        [
-            InlineKeyboardButton("➕ Add URL Buttons", callback_data="b_add_btn"),
-            InlineKeyboardButton("👁 Preview", callback_data="b_preview"),
-        ],
-        [
-            InlineKeyboardButton("✏️ Edit Msg", callback_data="b_edit"),
-            InlineKeyboardButton("🗑 Delete/Clear", callback_data="b_clear"),
-        ],
-        [InlineKeyboardButton(f"🚀 SEND NOW ({label})", callback_data="b_send_now")],
-    ])
-    await bot.send_message(chat_id, "Broadcast ड्राफ्ट तैयार है। नीचे से कंट्रोल करें:", reply_markup=kb)
-
-# ================= MESSAGE HANDLER =================
-async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    user = update.effective_user
-    if not is_admin(user.id):
-        return
-    mode = context.user_data.get("mode")
-    if not mode:
-        return
-    msg = update.message
-
-    def extract_msg_data(m):
-        if m.photo:
-            return {
-                "media_type": "photo",
-                "file_id": m.photo[-1].file_id,
-                "text": m.caption or "",
-                "entities": serialize_entities(m.caption_entities),
-                "buttons": [],
-            }
-        if m.video:
-            return {
-                "media_type": "video",
-                "file_id": m.video.file_id,
-                "text": m.caption or "",
-                "entities": serialize_entities(m.caption_entities),
-                "buttons": [],
-            }
-        return {
-            "media_type": "text",
-            "file_id": None,
-            "text": m.text or "",
-            "entities": serialize_entities(m.entities),
-            "buttons": [],
-        }
-
-    if mode == "w_add_msg":
-        data = extract_msg_data(msg)
-        existing = list(db.collection("welcome_messages").stream())
-        data["order"] = len(existing) + 1
-        ref = db.collection("welcome_messages").document()
-        ref.set(data)
-        context.user_data.clear()
-        kb = InlineKeyboardMarkup([
-            [InlineKeyboardButton("➕ Add URL Button", callback_data=f"w_addbtn_{ref.id}")],
-            [InlineKeyboardButton("👁 Preview", callback_data=f"w_view_{ref.id}")],
-            [InlineKeyboardButton("🔙 Admin Menu", callback_data="back_menu")],
-        ])
-        await msg.reply_text("✅ Welcome Message सेव हो गया!", reply_markup=kb)
-
-    elif mode == "w_add_btn":
-        doc_id = context.user_data.get("target_doc")
-        new_btns = []
-        for line in (msg.text or "").splitlines():
-            if "|" in line:
-                name, url = line.split("|", 1)
-                new_btns.append({"text": name.strip(), "url": url.strip()})
-        if new_btns and doc_id:
-            doc_ref = db.collection("welcome_messages").document(doc_id)
-            doc = doc_ref.get()
-            if doc.exists:
-                old_btns = doc.to_dict().get("buttons", [])
-                doc_ref.update({"buttons": old_btns + new_btns})
-                await msg.reply_text(f"✅ {len(new_btns)} बटन जोड़े गए!", reply_markup=get_admin_menu())
-        context.user_data.clear()
-
-    elif mode == "b_compose":
-        context.user_data["b_draft"] = extract_msg_data(msg)
         context.user_data["mode"] = None
-        await show_broadcast_controls(context.bot, user.id, context.user_data.get("b_target", "left"))
+        await msg.reply_text(
+            f"✅ Broadcast complete: Sent={sent}, Failed={failed}",
+            reply_markup=admin_panel_keyboard(),
+        )
 
-    elif mode == "b_add_btn":
-        draft = context.user_data.get("b_draft")
-        if draft:
-            for line in (msg.text or "").splitlines():
-                if "|" in line:
-                    name, url = line.split("|", 1)
-                    draft.setdefault("buttons", []).append({"text": name.strip(), "url": url.strip()})
-            context.user_data["b_draft"] = draft
-            context.user_data["mode"] = None
-            await msg.reply_text("✅ बटन जोड़े गए!")
-            await show_broadcast_controls(context.bot, user.id, context.user_data.get("b_target", "left"))
 
-# ================= MAIN =================
-def main():
-    Thread(target=run_flask, daemon=True).start()
+# ----------------- Flask Health Server -----------------
+flask_app = Flask(__name__)
+
+
+@flask_app.route("/")
+@flask_app.route("/health")
+def health() -> str:
+    return "OK", 200
+
+
+def run_flask() -> None:
+    flask_app.run(host="0.0.0.0", port=PORT, debug=False, use_reloader=False)
+
+
+def main() -> None:
+    if not BOT_TOKEN:
+        raise RuntimeError("BOT_TOKEN environment variable is missing.")
+
+    init_sqlite()
+    threading.Thread(target=run_flask, daemon=True).start()
 
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", start_cmd))
-    app.add_handler(CommandHandler("admin", admin_cmd))
-    app.add_handler(CommandHandler("addadmin", addadmin_cmd))
-    app.add_handler(CallbackQueryHandler(button_handler))
-    app.add_handler(ChatMemberHandler(track_chat_member, ChatMemberHandler.CHAT_MEMBER))
+    app.add_handler(ChatJoinRequestHandler(handle_join_request))
+    app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, message_handler))
 
-    logger.info("Bot started successfully!")
-    app.run_polling(allowed_updates=Update.ALL_TYPES)
+    logger.info("Bot started with ChatJoinRequestHandler enabled.")
+    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
+
 
 if __name__ == "__main__":
     main()
