@@ -34,11 +34,14 @@ PORT = int(os.getenv("PORT", "10000") or "10000")
 DB_PATH = "bot_data.db"
 STATE_FILE = "bot_state.json"
 
-# Optional Firebase Admin SDK support
+# ----------------- Firebase Admin SDK Support -----------------
 FIREBASE_READY = False
 FIREBASE_BUCKET_REF = None
 try:
-    creds_raw = os.getenv("FIREBASE_CREDS_JSON", "").strip()
+    # Render ke FIREBASE_CRED_JSON aur FIREBASE_CREDS_JSON dono ko support karta hai
+    creds_raw = (
+        os.getenv("FIREBASE_CRED_JSON") or os.getenv("FIREBASE_CREDS_JSON") or ""
+    ).strip()
     db_url = os.getenv("FIREBASE_DB_URL", "").strip()
     if creds_raw and db_url:
         import firebase_admin
@@ -50,9 +53,13 @@ try:
             firebase_admin.initialize_app(cred, {"databaseURL": db_url})
         FIREBASE_BUCKET_REF = fb_db.reference("joinwelcomebot")
         FIREBASE_READY = True
-        logger.info("Firebase Realtime Database initialized.")
+        logger.info("✅ Firebase Realtime Database initialized successfully!")
+    else:
+        logger.warning(
+            "FIREBASE_CRED_JSON ya FIREBASE_DB_URL missing hai. Local storage use ho raha hai."
+        )
 except Exception as exc:
-    logger.warning("Firebase init skipped/failed, using local DB/JSON: %s", exc)
+    logger.warning("Firebase init failed, using local DB/JSON: %s", exc)
 
 
 # ----------------- Persistence Layer -----------------
@@ -82,11 +89,75 @@ def init_sqlite() -> None:
     conn.close()
 
 
+def sync_from_firebase() -> None:
+    """Bot start hone par Firebase se saara permanent data (users & admins) local DB mein load karta hai."""
+    if not (FIREBASE_READY and FIREBASE_BUCKET_REF is not None):
+        return
+
+    try:
+        # 1. Sync Users
+        remote_users = FIREBASE_BUCKET_REF.child("users").get()
+        if isinstance(remote_users, dict):
+            conn = sqlite3.connect(DB_PATH)
+            cur = conn.cursor()
+            for uid_str, udata in remote_users.items():
+                if not isinstance(udata, dict):
+                    continue
+                uid = int(udata.get("user_id", uid_str))
+                uname = str(udata.get("username") or "")
+                fname = str(udata.get("first_name") or "")
+                left_ch = int(udata.get("left_channel") or 0)
+                cur.execute(
+                    """
+                    INSERT INTO users (user_id, username, first_name, left_channel)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET
+                        username = COALESCE(NULLIF(excluded.username, ''), users.username),
+                        first_name = COALESCE(NULLIF(excluded.first_name, ''), users.first_name),
+                        left_channel = excluded.left_channel
+                    """,
+                    (uid, uname, fname, left_ch),
+                )
+            conn.commit()
+            conn.close()
+            logger.info("Synced %s users from Firebase.", len(remote_users))
+
+        # 2. Sync Admins
+        remote_admins = FIREBASE_BUCKET_REF.child("admins").get()
+        if isinstance(remote_admins, dict):
+            conn = sqlite3.connect(DB_PATH)
+            cur = conn.cursor()
+            for aid_str, is_adm in remote_admins.items():
+                if is_adm:
+                    cur.execute(
+                        "INSERT OR IGNORE INTO admins (user_id) VALUES (?)",
+                        (int(aid_str),),
+                    )
+            conn.commit()
+            conn.close()
+            logger.info("Synced %s admins from Firebase.", len(remote_admins))
+    except Exception as exc:
+        logger.warning("Firebase initial sync failed: %s", exc)
+
+
 def default_state() -> Dict[str, Any]:
     return {
         "welcomes": [],  # List of dicts: {type, text, file_id, file_name, entities, buttons}
         "delay_seconds": 0.6,
     }
+
+
+def _normalize_welcomes(raw_welcomes: Any) -> List[Dict[str, Any]]:
+    """Firebase se aane wale list ya dict format ko safe list mein convert karta hai."""
+    if isinstance(raw_welcomes, list):
+        return [w for w in raw_welcomes if isinstance(w, dict)]
+    if isinstance(raw_welcomes, dict):
+        try:
+            keys = sorted(raw_welcomes.keys(), key=lambda x: int(x) if str(x).isdigit() else 999999)
+            return [raw_welcomes[k] for k in keys if isinstance(raw_welcomes[k], dict)]
+        except Exception:
+            return [v for v in raw_welcomes.values() if isinstance(v, dict)]
+    return []
 
 
 def load_state() -> Dict[str, Any]:
@@ -95,10 +166,9 @@ def load_state() -> Dict[str, Any]:
         try:
             remote = FIREBASE_BUCKET_REF.child("state").get()
             if isinstance(remote, dict):
-                if "welcomes" in remote and isinstance(remote["welcomes"], list):
-                    state["welcomes"] = remote["welcomes"]
+                if "welcomes" in remote:
+                    state["welcomes"] = _normalize_welcomes(remote["welcomes"])
                 elif "welcome" in remote and isinstance(remote["welcome"], dict):
-                    # Backwards compatibility from single welcome format
                     state["welcomes"] = [remote["welcome"]]
                 if "delay_seconds" in remote:
                     state["delay_seconds"] = float(remote["delay_seconds"])
@@ -111,8 +181,8 @@ def load_state() -> Dict[str, Any]:
             with open(STATE_FILE, "r", encoding="utf-8") as f:
                 loaded = json.load(f)
                 if isinstance(loaded, dict):
-                    if "welcomes" in loaded and isinstance(loaded["welcomes"], list):
-                        state["welcomes"] = loaded["welcomes"]
+                    if "welcomes" in loaded:
+                        state["welcomes"] = _normalize_welcomes(loaded["welcomes"])
                     elif "welcome" in loaded and isinstance(loaded["welcome"], dict):
                         state["welcomes"] = [loaded["welcome"]]
                     if "delay_seconds" in loaded:
@@ -173,6 +243,24 @@ def upsert_user(
 
 
 def get_all_users(only_left: bool = False) -> List[int]:
+    if FIREBASE_READY and FIREBASE_BUCKET_REF is not None:
+        try:
+            remote_users = FIREBASE_BUCKET_REF.child("users").get()
+            if isinstance(remote_users, dict):
+                result: List[int] = []
+                for uid_str, udata in remote_users.items():
+                    if not isinstance(udata, dict):
+                        continue
+                    uid = int(udata.get("user_id", uid_str))
+                    if only_left:
+                        if int(udata.get("left_channel") or 0) == 1:
+                            result.append(uid)
+                    else:
+                        result.append(uid)
+                return result
+        except Exception as exc:
+            logger.warning("Firebase get_all_users failed, using SQLite: %s", exc)
+
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     if only_left:
@@ -185,6 +273,24 @@ def get_all_users(only_left: bool = False) -> List[int]:
 
 
 def get_stats() -> Dict[str, int]:
+    if FIREBASE_READY and FIREBASE_BUCKET_REF is not None:
+        try:
+            remote_users = FIREBASE_BUCKET_REF.child("users").get()
+            if isinstance(remote_users, dict):
+                total = len(remote_users)
+                left_cnt = sum(
+                    1
+                    for udata in remote_users.values()
+                    if isinstance(udata, dict) and int(udata.get("left_channel") or 0) == 1
+                )
+                return {
+                    "total": total,
+                    "left": left_cnt,
+                    "active": max(0, total - left_cnt),
+                }
+        except Exception as exc:
+            logger.warning("Firebase get_stats failed, using SQLite: %s", exc)
+
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute("SELECT COUNT(*) FROM users")
@@ -207,7 +313,16 @@ def is_admin(user_id: int) -> bool:
     cur.execute("SELECT 1 FROM admins WHERE user_id = ?", (user_id,))
     row = cur.fetchone()
     conn.close()
-    return row is not None
+    if row is not None:
+        return True
+
+    if FIREBASE_READY and FIREBASE_BUCKET_REF is not None:
+        try:
+            val = FIREBASE_BUCKET_REF.child("admins").child(str(user_id)).get()
+            return bool(val)
+        except Exception:
+            pass
+    return False
 
 
 def add_admin_db(user_id: int) -> None:
@@ -216,6 +331,12 @@ def add_admin_db(user_id: int) -> None:
     cur.execute("INSERT OR IGNORE INTO admins (user_id) VALUES (?)", (user_id,))
     conn.commit()
     conn.close()
+
+    if FIREBASE_READY and FIREBASE_BUCKET_REF is not None:
+        try:
+            FIREBASE_BUCKET_REF.child("admins").child(str(user_id)).set(True)
+        except Exception as exc:
+            logger.warning("Firebase add_admin failed: %s", exc)
 
 
 def remove_admin_db(user_id: int) -> None:
@@ -227,14 +348,38 @@ def remove_admin_db(user_id: int) -> None:
     conn.commit()
     conn.close()
 
+    if FIREBASE_READY and FIREBASE_BUCKET_REF is not None:
+        try:
+            FIREBASE_BUCKET_REF.child("admins").child(str(user_id)).delete()
+        except Exception as exc:
+            logger.warning("Firebase remove_admin failed: %s", exc)
+
 
 def get_admins_list() -> List[int]:
+    admins_set = set()
+    if OWNER_ID:
+        admins_set.add(OWNER_ID)
+
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     cur.execute("SELECT user_id FROM admins")
-    rows = [int(r[0]) for r in cur.fetchall()]
+    for r in cur.fetchall():
+        admins_set.add(int(r[0]))
     conn.close()
-    if OWNER_ID and OWNER_ID not in rows:
+
+    if FIREBASE_READY and FIREBASE_BUCKET_REF is not None:
+        try:
+            remote_admins = FIREBASE_BUCKET_REF.child("admins").get()
+            if isinstance(remote_admins, dict):
+                for aid_str, is_adm in remote_admins.items():
+                    if is_adm:
+                        admins_set.add(int(aid_str))
+        except Exception:
+            pass
+
+    rows = sorted(admins_set)
+    if OWNER_ID and OWNER_ID in rows:
+        rows.remove(OWNER_ID)
         rows.insert(0, OWNER_ID)
     return rows
 
@@ -252,7 +397,9 @@ def serialize_entities(entities: Optional[List[MessageEntity]]) -> List[Dict[str
     return out
 
 
-def deserialize_entities(raw_entities: Optional[List[Dict[str, Any]]]) -> Optional[List[MessageEntity]]:
+def deserialize_entities(
+    raw_entities: Optional[List[Dict[str, Any]]],
+) -> Optional[List[MessageEntity]]:
     if not raw_entities:
         return None
     result: List[MessageEntity] = []
@@ -351,8 +498,12 @@ async def send_single_welcome(
     raw_text = item.get("text") or ""
     raw_entities = item.get("entities") or []
 
-    text, entities = replace_placeholder_with_entities(raw_text, raw_entities, "{user_name}", display_name)
-    text, entities = replace_placeholder_with_entities(text, serialize_entities(entities), "{username}", username or display_name)
+    text, entities = replace_placeholder_with_entities(
+        raw_text, raw_entities, "{user_name}", display_name
+    )
+    text, entities = replace_placeholder_with_entities(
+        text, serialize_entities(entities), "{username}", username or display_name
+    )
 
     markup = build_buttons_markup(item.get("buttons") or [])
     msg_type = item.get("type") or "text"
@@ -424,8 +575,10 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     upsert_user(user.id, user.username or "", user.first_name or "", left_channel=0)
 
     if is_admin(user.id):
+        fb_status = "🟢 Connected" if FIREBASE_READY else "🔴 Local Only"
         await update.message.reply_text(
-            "🛠 <b>Admin Panel</b>\nMultiple Welcome Messages (Text, Photo, Video, APK), Premium Emoji, Broadcast & Admins manage karein:",
+            f"🛠 <b>Admin Panel</b>\nFirebase Status: {fb_status}\n"
+            "Multiple Welcome Messages (Text, Photo, Video, APK), Premium Emoji, Broadcast & Admins manage karein:",
             parse_mode=ParseMode.HTML,
             reply_markup=admin_panel_keyboard(user.id),
         )
@@ -443,11 +596,16 @@ async def addadmin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not user or not update.message or not is_owner(user.id):
         return
     if not context.args or not context.args[0].isdigit():
-        await update.message.reply_text("Usage: <code>/addadmin 123456789</code>", parse_mode=ParseMode.HTML)
+        await update.message.reply_text(
+            "Usage: <code>/addadmin 123456789</code>", parse_mode=ParseMode.HTML
+        )
         return
     new_admin_id = int(context.args[0])
     add_admin_db(new_admin_id)
-    await update.message.reply_text(f"✅ User <code>{new_admin_id}</code> ko Admin bana diya gaya!", parse_mode=ParseMode.HTML)
+    await update.message.reply_text(
+        f"✅ User <code>{new_admin_id}</code> ko Admin bana diya gaya!",
+        parse_mode=ParseMode.HTML,
+    )
 
 
 async def deladmin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -455,14 +613,19 @@ async def deladmin_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
     if not user or not update.message or not is_owner(user.id):
         return
     if not context.args or not context.args[0].isdigit():
-        await update.message.reply_text("Usage: <code>/deladmin 123456789</code>", parse_mode=ParseMode.HTML)
+        await update.message.reply_text(
+            "Usage: <code>/deladmin 123456789</code>", parse_mode=ParseMode.HTML
+        )
         return
     target_id = int(context.args[0])
     if is_owner(target_id):
         await update.message.reply_text("❌ Owner ko remove nahi kiya ja sakta.")
         return
     remove_admin_db(target_id)
-    await update.message.reply_text(f"✅ User <code>{target_id}</code> ko Admin se hata diya gaya.", parse_mode=ParseMode.HTML)
+    await update.message.reply_text(
+        f"✅ User <code>{target_id}</code> ko Admin se hata diya gaya.",
+        parse_mode=ParseMode.HTML,
+    )
 
 
 async def admins_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -493,7 +656,9 @@ async def handle_join_request(update: Update, context: ContextTypes.DEFAULT_TYPE
         )
         logger.info("Instant welcome sequence sent to user_id=%s", user.id)
     except Forbidden:
-        logger.warning("User %s has not started/blocked the bot; DM blocked by Telegram.", user.id)
+        logger.warning(
+            "User %s has not started/blocked the bot; DM blocked by Telegram.", user.id
+        )
     except TelegramError as exc:
         logger.error("Failed to send welcome sequence to %s: %s", user.id, exc)
 
@@ -509,7 +674,11 @@ async def handle_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE)
     if status in (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED):
         upsert_user(user.id, user.username or "", user.first_name or "", left_channel=1)
         logger.info("Marked user_id=%s as LEFT channel.", user.id)
-    elif status in (ChatMemberStatus.MEMBER, ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER):
+    elif status in (
+        ChatMemberStatus.MEMBER,
+        ChatMemberStatus.ADMINISTRATOR,
+        ChatMemberStatus.OWNER,
+    ):
         upsert_user(user.id, user.username or "", user.first_name or "", left_channel=0)
 
 
@@ -532,7 +701,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             "➕ <b>Naya Welcome Message bhejein</b> (Text / Photo / Video / APK Document).\n"
             "• Naam ke liye <code>{user_name}</code> likhein.\n"
             "• Premium Emoji direct message mein use karein—wo preserve honge.\n"
-            "• Yeh sequence mein agle number par jud jayega.",
+            "• Yeh sequence mein agle number par permanently save ho jayega.",
             parse_mode=ParseMode.HTML,
         )
     elif data == "list_welcome":
@@ -550,8 +719,16 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             snippet = (w.get("text") or w.get("file_name") or "")[:30]
             btn_cnt = len(w.get("buttons") or [])
             lines.append(f"<b>#{idx + 1}</b> [{w_type}] {snippet} (Buttons: {btn_cnt})")
-            kb.append([InlineKeyboardButton(f"🗑 Delete #{idx + 1}", callback_data=f"del_w_{idx}")])
-        kb.append([InlineKeyboardButton("🧹 Clear All Welcomes", callback_data="clear_welcomes")])
+            kb.append(
+                [
+                    InlineKeyboardButton(
+                        f"🗑 Delete #{idx + 1}", callback_data=f"del_w_{idx}"
+                    )
+                ]
+            )
+        kb.append(
+            [InlineKeyboardButton("🧹 Clear All Welcomes", callback_data="clear_welcomes")]
+        )
         await query.message.reply_text(
             "\n".join(lines),
             parse_mode=ParseMode.HTML,
@@ -605,8 +782,9 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         )
     elif data == "stats":
         st = get_stats()
+        fb_status = "🟢 Firebase Synced" if FIREBASE_READY else "🔴 Local DB Only"
         await query.message.reply_text(
-            f"📊 <b>Bot Stats</b>\n"
+            f"📊 <b>Bot Stats</b> ({fb_status})\n"
             f"• Total Users Started: <b>{st['total']}</b>\n"
             f"• Active Users: <b>{st['active']}</b>\n"
             f"• Left Channel Users: <b>{st['left']}</b>",
@@ -693,7 +871,10 @@ async def message_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
     elif mode == "await_button":
         raw = (msg.text or "").strip()
         if "|" not in raw:
-            await msg.reply_text("❌ Format galat hai. Use: <code>VIP | https://t.me/...</code>", parse_mode=ParseMode.HTML)
+            await msg.reply_text(
+                "❌ Format galat hai. Use: <code>VIP | https://t.me/...</code>",
+                parse_mode=ParseMode.HTML,
+            )
             return
         name, url = [part.strip() for part in raw.split("|", 1)]
         if not name or not (url.startswith("http://") or url.startswith("https://")):
@@ -753,6 +934,7 @@ def main() -> None:
         raise RuntimeError("BOT_TOKEN environment variable is missing.")
 
     init_sqlite()
+    sync_from_firebase()
     threading.Thread(target=run_flask, daemon=True).start()
 
     app = Application.builder().token(BOT_TOKEN).build()
@@ -765,7 +947,9 @@ def main() -> None:
     app.add_handler(CallbackQueryHandler(callback_handler))
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, message_handler))
 
-    logger.info("Bot started with Multi-Welcome Sequence, Premium Emoji entities & JoinRequestHandler.")
+    logger.info(
+        "Bot started with Permanent Firebase Sync, Multi-Welcome Sequence & Premium Emoji support."
+    )
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
 
