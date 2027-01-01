@@ -4,6 +4,7 @@ import logging
 import os
 import sqlite3
 import threading
+import time
 from typing import Any, Dict, List, Optional
 
 from flask import Flask
@@ -38,7 +39,6 @@ STATE_FILE = "bot_state.json"
 FIREBASE_READY = False
 FIREBASE_BUCKET_REF = None
 try:
-    # Render ke FIREBASE_CRED_JSON aur FIREBASE_CREDS_JSON dono ko support karta hai
     creds_raw = (
         os.getenv("FIREBASE_CRED_JSON") or os.getenv("FIREBASE_CREDS_JSON") or ""
     ).strip()
@@ -78,6 +78,16 @@ def init_sqlite() -> None:
     )
     cur.execute(
         """
+        CREATE TABLE IF NOT EXISTS left_users (
+            user_id INTEGER PRIMARY KEY,
+            username TEXT,
+            first_name TEXT,
+            left_at INTEGER DEFAULT 0
+        )
+        """
+    )
+    cur.execute(
+        """
         CREATE TABLE IF NOT EXISTS admins (
             user_id INTEGER PRIMARY KEY
         )
@@ -90,16 +100,17 @@ def init_sqlite() -> None:
 
 
 def sync_from_firebase() -> None:
-    """Bot start hone par Firebase se saara permanent data (users & admins) local DB mein load karta hai."""
+    """Bot start hone par Firebase se saara permanent data (users, left_users & admins) local DB mein load karta hai."""
     if not (FIREBASE_READY and FIREBASE_BUCKET_REF is not None):
         return
 
     try:
+        conn = sqlite3.connect(DB_PATH)
+        cur = conn.cursor()
+
         # 1. Sync Users
         remote_users = FIREBASE_BUCKET_REF.child("users").get()
         if isinstance(remote_users, dict):
-            conn = sqlite3.connect(DB_PATH)
-            cur = conn.cursor()
             for uid_str, udata in remote_users.items():
                 if not isinstance(udata, dict):
                     continue
@@ -118,24 +129,44 @@ def sync_from_firebase() -> None:
                     """,
                     (uid, uname, fname, left_ch),
                 )
-            conn.commit()
-            conn.close()
             logger.info("Synced %s users from Firebase.", len(remote_users))
 
-        # 2. Sync Admins
+        # 2. Sync Dedicated Left Users Node
+        remote_left = FIREBASE_BUCKET_REF.child("left_users").get()
+        if isinstance(remote_left, dict):
+            for uid_str, ldata in remote_left.items():
+                if not isinstance(ldata, dict):
+                    continue
+                uid = int(ldata.get("user_id", uid_str))
+                uname = str(ldata.get("username") or "")
+                fname = str(ldata.get("first_name") or "")
+                left_at = int(ldata.get("left_at") or 0)
+                cur.execute(
+                    """
+                    INSERT INTO left_users (user_id, username, first_name, left_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(user_id) DO UPDATE SET
+                        username = COALESCE(NULLIF(excluded.username, ''), left_users.username),
+                        first_name = COALESCE(NULLIF(excluded.first_name, ''), left_users.first_name),
+                        left_at = excluded.left_at
+                    """,
+                    (uid, uname, fname, left_at),
+                )
+            logger.info("Synced %s left_users from Firebase.", len(remote_left))
+
+        # 3. Sync Admins
         remote_admins = FIREBASE_BUCKET_REF.child("admins").get()
         if isinstance(remote_admins, dict):
-            conn = sqlite3.connect(DB_PATH)
-            cur = conn.cursor()
             for aid_str, is_adm in remote_admins.items():
                 if is_adm:
                     cur.execute(
                         "INSERT OR IGNORE INTO admins (user_id) VALUES (?)",
                         (int(aid_str),),
                     )
-            conn.commit()
-            conn.close()
             logger.info("Synced %s admins from Firebase.", len(remote_admins))
+
+        conn.commit()
+        conn.close()
     except Exception as exc:
         logger.warning("Firebase initial sync failed: %s", exc)
 
@@ -148,12 +179,13 @@ def default_state() -> Dict[str, Any]:
 
 
 def _normalize_welcomes(raw_welcomes: Any) -> List[Dict[str, Any]]:
-    """Firebase se aane wale list ya dict format ko safe list mein convert karta hai."""
     if isinstance(raw_welcomes, list):
         return [w for w in raw_welcomes if isinstance(w, dict)]
     if isinstance(raw_welcomes, dict):
         try:
-            keys = sorted(raw_welcomes.keys(), key=lambda x: int(x) if str(x).isdigit() else 999999)
+            keys = sorted(
+                raw_welcomes.keys(), key=lambda x: int(x) if str(x).isdigit() else 999999
+            )
             return [raw_welcomes[k] for k in keys if isinstance(raw_welcomes[k], dict)]
         except Exception:
             return [v for v in raw_welcomes.values() if isinstance(v, dict)]
@@ -225,6 +257,20 @@ def upsert_user(
         """,
         (user_id, username, first_name, left_channel, left_channel),
     )
+
+    now_ts = int(time.time())
+    if left_channel == 1:
+        cur.execute(
+            """
+            INSERT INTO left_users (user_id, username, first_name, left_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                username = COALESCE(NULLIF(excluded.username, ''), left_users.username),
+                first_name = COALESCE(NULLIF(excluded.first_name, ''), left_users.first_name),
+                left_at = excluded.left_at
+            """,
+            (user_id, username, first_name, now_ts),
+        )
     conn.commit()
     conn.close()
 
@@ -238,6 +284,18 @@ def upsert_user(
             if left_channel is not None:
                 payload["left_channel"] = left_channel
             FIREBASE_BUCKET_REF.child("users").child(str(user_id)).update(payload)
+
+            # Channel chhodne par alag permanent 'left_users' node mein save karega
+            if left_channel == 1:
+                left_payload = {
+                    "user_id": user_id,
+                    "username": username,
+                    "first_name": first_name,
+                    "left_at": now_ts,
+                }
+                FIREBASE_BUCKET_REF.child("left_users").child(str(user_id)).update(
+                    left_payload
+                )
         except Exception as exc:
             logger.warning("Firebase upsert_user failed: %s", exc)
 
@@ -245,26 +303,38 @@ def upsert_user(
 def get_all_users(only_left: bool = False) -> List[int]:
     if FIREBASE_READY and FIREBASE_BUCKET_REF is not None:
         try:
-            remote_users = FIREBASE_BUCKET_REF.child("users").get()
-            if isinstance(remote_users, dict):
-                result: List[int] = []
-                for uid_str, udata in remote_users.items():
-                    if not isinstance(udata, dict):
-                        continue
-                    uid = int(udata.get("user_id", uid_str))
-                    if only_left:
-                        if int(udata.get("left_channel") or 0) == 1:
-                            result.append(uid)
-                    else:
-                        result.append(uid)
-                return result
+            ids_set = set()
+            if only_left:
+                remote_left = FIREBASE_BUCKET_REF.child("left_users").get()
+                if isinstance(remote_left, dict):
+                    for uid_str, ldata in remote_left.items():
+                        if isinstance(ldata, dict):
+                            ids_set.add(int(ldata.get("user_id", uid_str)))
+                remote_users = FIREBASE_BUCKET_REF.child("users").get()
+                if isinstance(remote_users, dict):
+                    for uid_str, udata in remote_users.items():
+                        if (
+                            isinstance(udata, dict)
+                            and int(udata.get("left_channel") or 0) == 1
+                        ):
+                            ids_set.add(int(udata.get("user_id", uid_str)))
+                return list(ids_set)
+            else:
+                remote_users = FIREBASE_BUCKET_REF.child("users").get()
+                if isinstance(remote_users, dict):
+                    for uid_str, udata in remote_users.items():
+                        if isinstance(udata, dict):
+                            ids_set.add(int(udata.get("user_id", uid_str)))
+                return list(ids_set)
         except Exception as exc:
             logger.warning("Firebase get_all_users failed, using SQLite: %s", exc)
 
     conn = sqlite3.connect(DB_PATH)
     cur = conn.cursor()
     if only_left:
-        cur.execute("SELECT user_id FROM users WHERE left_channel = 1")
+        cur.execute(
+            "SELECT user_id FROM left_users UNION SELECT user_id FROM users WHERE left_channel = 1"
+        )
     else:
         cur.execute("SELECT user_id FROM users")
     rows = [int(r[0]) for r in cur.fetchall()]
@@ -275,19 +345,31 @@ def get_all_users(only_left: bool = False) -> List[int]:
 def get_stats() -> Dict[str, int]:
     if FIREBASE_READY and FIREBASE_BUCKET_REF is not None:
         try:
-            remote_users = FIREBASE_BUCKET_REF.child("users").get()
+            remote_users = FIREBASE_BUCKET_REF.child("users").get() or {}
+            remote_left = FIREBASE_BUCKET_REF.child("left_users").get() or {}
+            total_ids = set()
+            left_ids = set()
+
             if isinstance(remote_users, dict):
-                total = len(remote_users)
-                left_cnt = sum(
-                    1
-                    for udata in remote_users.values()
-                    if isinstance(udata, dict) and int(udata.get("left_channel") or 0) == 1
-                )
-                return {
-                    "total": total,
-                    "left": left_cnt,
-                    "active": max(0, total - left_cnt),
-                }
+                for uid_str, udata in remote_users.items():
+                    if isinstance(udata, dict):
+                        uid = int(udata.get("user_id", uid_str))
+                        total_ids.add(uid)
+                        if int(udata.get("left_channel") or 0) == 1:
+                            left_ids.add(uid)
+
+            if isinstance(remote_left, dict):
+                for uid_str, ldata in remote_left.items():
+                    if isinstance(ldata, dict):
+                        left_ids.add(int(ldata.get("user_id", uid_str)))
+
+            total = len(total_ids)
+            left_cnt = len(left_ids)
+            return {
+                "total": total,
+                "left": left_cnt,
+                "active": max(0, total - left_cnt),
+            }
         except Exception as exc:
             logger.warning("Firebase get_stats failed, using SQLite: %s", exc)
 
@@ -295,7 +377,9 @@ def get_stats() -> Dict[str, int]:
     cur = conn.cursor()
     cur.execute("SELECT COUNT(*) FROM users")
     total = int(cur.fetchone()[0])
-    cur.execute("SELECT COUNT(*) FROM users WHERE left_channel = 1")
+    cur.execute(
+        "SELECT COUNT(*) FROM (SELECT user_id FROM left_users UNION SELECT user_id FROM users WHERE left_channel = 1)"
+    )
     left_cnt = int(cur.fetchone()[0])
     conn.close()
     return {"total": total, "left": left_cnt, "active": max(0, total - left_cnt)}
@@ -419,7 +503,6 @@ def replace_placeholder_with_entities(
     placeholder: str,
     replacement: str,
 ) -> tuple[str, Optional[List[MessageEntity]]]:
-    """Replaces placeholder in text while shifting MessageEntity offsets accurately for UTF-16."""
     if not text:
         return text, None
     if placeholder not in text:
@@ -578,7 +661,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         fb_status = "🟢 Connected" if FIREBASE_READY else "🔴 Local Only"
         await update.message.reply_text(
             f"🛠 <b>Admin Panel</b>\nFirebase Status: {fb_status}\n"
-            "Multiple Welcome Messages (Text, Photo, Video, APK), Premium Emoji, Broadcast & Admins manage karein:",
+            "Multiple Welcome Messages (Text, Photo, Video, APK), Premium Emoji, Permanent Left Users Tracking, Broadcast & Admins manage karein:",
             parse_mode=ParseMode.HTML,
             reply_markup=admin_panel_keyboard(user.id),
         )
@@ -673,7 +756,7 @@ async def handle_chat_member(update: Update, context: ContextTypes.DEFAULT_TYPE)
     status = cm.new_chat_member.status
     if status in (ChatMemberStatus.LEFT, ChatMemberStatus.BANNED):
         upsert_user(user.id, user.username or "", user.first_name or "", left_channel=1)
-        logger.info("Marked user_id=%s as LEFT channel.", user.id)
+        logger.info("Saved user_id=%s permanently in left_users.", user.id)
     elif status in (
         ChatMemberStatus.MEMBER,
         ChatMemberStatus.ADMINISTRATOR,
@@ -787,7 +870,7 @@ async def callback_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -
             f"📊 <b>Bot Stats</b> ({fb_status})\n"
             f"• Total Users Started: <b>{st['total']}</b>\n"
             f"• Active Users: <b>{st['active']}</b>\n"
-            f"• Left Channel Users: <b>{st['left']}</b>",
+            f"• Left Channel Users (Permanent): <b>{st['left']}</b>",
             parse_mode=ParseMode.HTML,
             reply_markup=admin_panel_keyboard(user_id),
         )
@@ -948,7 +1031,7 @@ def main() -> None:
     app.add_handler(MessageHandler(filters.ALL & ~filters.COMMAND, message_handler))
 
     logger.info(
-        "Bot started with Permanent Firebase Sync, Multi-Welcome Sequence & Premium Emoji support."
+        "Bot started with Permanent Firebase Sync, Left Users Node, Multi-Welcome & Premium Emoji support."
     )
     app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
 
